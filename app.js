@@ -263,7 +263,27 @@ function updateBudget() {
     saveBudget();
     filterData();
     toggleBudgetModal();
+    fetch(APPS_SCRIPT_URL, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'save_budget', budget: currentBudget })
+    }).catch(() => { /* offline fallback already saved locally */ });
   }
+}
+
+async function fetchRemoteBudget() {
+  try {
+    const res = await fetch(APPS_SCRIPT_URL + '?action=get_budget&_=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.ok && typeof data.budget === 'number' && data.budget > 0 && data.budget !== currentBudget) {
+      currentBudget = data.budget;
+      if ($.budgetInput) $.budgetInput.value = currentBudget;
+      saveBudget();
+      filterData();
+    }
+  } catch (_) { /* ignore */ }
 }
 
 function toggleBudgetModal() {
@@ -273,6 +293,38 @@ function toggleBudgetModal() {
 /* ---- Data fetching ---- */
 
 async function attemptFetchOnce() {
+  try {
+    const apiRes = await fetch(APPS_SCRIPT_URL + '?action=get_transactions&_=' + Date.now(), { cache: 'no-store' });
+    if (apiRes.ok) {
+      const apiData = await apiRes.json();
+      if (apiData && apiData.ok && Array.isArray(apiData.transactions)) {
+        const parsed = [];
+        let skipped = 0;
+        apiData.transactions.forEach(t => {
+          const d = parseFlexibleDate(t.date);
+          const amt = parseFloat(t.amount);
+          if (d && !isNaN(amt)) {
+            parsed.push({
+              date: d,
+              amount: amt,
+              description: t.description || 'Unspecified',
+              category: t.category || 'Other'
+            });
+          } else {
+            skipped++;
+          }
+        });
+        return {
+          parsed,
+          httpStatus: apiRes.status,
+          rawRowCount: apiData.transactions.length,
+          skipped,
+          rawSample: parsed.slice(-3).map(r => `${r.date.toISOString()} | ${r.amount} | ${r.description} | ${r.category}`).join('\n')
+        };
+      }
+    }
+  } catch (_) { /* fall back to CSV */ }
+
   const bustedUrl = CSV_URL + '&_=' + Date.now();
   const response = await fetch(bustedUrl, { cache: 'no-store' });
   const httpStatus = response.status;
@@ -363,6 +415,7 @@ async function fetchData() {
       cacheTransactions(rawTransactions);
 
       filterData();
+      fetchRemoteBudget();
       setSyncLabel(`Updated ${formatSyncTime(new Date())}`, false);
       if (debugPanelOpen) renderDebugPanel();
       isFetching = false;
@@ -468,14 +521,16 @@ function getFilteredData() {
   return mergeLocalData(filtered);
 }
 
+function txnDedupeKey(t) {
+  const d = t.date instanceof Date ? t.date : new Date(t.date);
+  const day = isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+  return `${day}|${t.amount}|${t.description}|${t.category}`;
+}
+
 function getAllTransactions() {
   if (localTransactions.length === 0) return rawTransactions;
-  const csvHashes = new Set(rawTransactions.map(t =>
-    `${t.amount}|${t.description}|${t.category}`
-  ));
-  const locals = localTransactions.filter(t =>
-    !csvHashes.has(`${t.amount}|${t.description}|${t.category}`)
-  );
+  const csvHashes = new Set(rawTransactions.map(txnDedupeKey));
+  const locals = localTransactions.filter(t => !csvHashes.has(txnDedupeKey(t)));
   return rawTransactions.concat(locals)
     .slice()
     .sort((a, b) => b.date - a.date);
@@ -539,7 +594,9 @@ function updateDashboard(data) {
   /* Daily average */
   const cycle = getCycleDates();
   const totalDays = Math.round((cycle.end - cycle.start) / 86400000) + 1;
-  const daysElapsed = Math.max(1, Math.round((new Date() - cycle.start) / 86400000) + 1);
+  const nowMidnight = new Date();
+  nowMidnight.setHours(0, 0, 0, 0);
+  const daysElapsed = Math.max(1, Math.round((nowMidnight - cycle.start) / 86400000) + 1);
   const avgDay = expense / daysElapsed;
   const budgetDay = currentBudget / totalDays;
   $.dailyAvg.innerHTML = `<span>RM ${avgDay.toFixed(2)}</span>/day spent · <span>RM ${budgetDay.toFixed(2)}</span>/day budgeted`;
@@ -573,12 +630,14 @@ function getCycleDates() {
 
 function updatePaydayCountdown() {
   const now = new Date();
-  let payday = new Date(now.getFullYear(), now.getMonth(), 25);
-  if (now.getDate() >= 25) payday.setMonth(payday.getMonth() + 1);
+  if (now.getDate() === 25) {
+    $.paydayCountdown.innerHTML = 'Payday today <span>🎉</span>';
+    return;
+  }
+  const payday = new Date(now.getFullYear(), now.getMonth(), 25);
+  if (now.getDate() > 25) payday.setMonth(payday.getMonth() + 1);
   const diff = Math.ceil((payday - now) / 86400000);
-  $.paydayCountdown.innerHTML = diff === 0
-    ? 'Payday today <span>🎉</span>'
-    : `<span>${diff}</span> day${diff === 1 ? '' : 's'} until next payday`;
+  $.paydayCountdown.innerHTML = `<span>${diff}</span> day${diff === 1 ? '' : 's'} until next payday`;
 }
 
 function renderChangeChip(expense) {
@@ -608,7 +667,7 @@ function renderSmartInsight(expense, prevCatSums) {
   if (entries.length === 0) {
     insight = 'No spending yet this cycle. Add your first expense to start tracking.';
   } else if (expense > budget) {
-    insight = `You are RM ${fmtMoney(expense - budget)} over budget. Ease off non-essential spending to recover by payday.`;
+    insight = `You are ${fmtMoney(expense - budget)} over budget. Ease off non-essential spending to recover by payday.`;
   } else {
     const top = entries[0];
     const pct = Math.round((top[1] / budget) * 100);
@@ -616,13 +675,23 @@ function renderSmartInsight(expense, prevCatSums) {
     if (prevTop && prevTop[0] === top[0]) {
       const diff = top[1] - prevTop[1];
       insight = diff > 0
-        ? `${top[0]} is still your top spend (RM ${fmtMoney(top[1])}). That is RM ${fmtMoney(diff)} above last cycle.`
-        : `${top[0]} stays your top spend, down RM ${fmtMoney(-diff)} from last cycle. Nice.`;
+        ? `${top[0]} is still your top spend (${fmtMoney(top[1])}). That is ${fmtMoney(diff)} above last cycle.`
+        : `${top[0]} stays your top spend, down ${fmtMoney(-diff)} from last cycle. Nice.`;
     } else {
       insight = `${top[0]} is your biggest spend this cycle at ${pct}% of budget. Consider trimming it to stay on track.`;
     }
   }
   $.insightText.innerHTML = insight;
+}
+
+function computeSavingsPotBalances(entries) {
+  const map = {};
+  entries.forEach(e => {
+    if (e && e.potId) {
+      map[e.potId] = (map[e.potId] || 0) + Number(e.amount || 0);
+    }
+  });
+  return map;
 }
 
 function renderTopGoal() {
@@ -632,9 +701,13 @@ function renderTopGoal() {
   try {
     const banks = JSON.parse(localStorage.getItem('ournest_savings_banks') || '[]');
     const rawPots = JSON.parse(localStorage.getItem('ournest_savings_pots') || '[]');
+    const entries = JSON.parse(localStorage.getItem('ournest_savings_entries') || '[]');
+    const balances = computeSavingsPotBalances(entries);
     pots = rawPots.map(p => {
-      const bank = banks.find(b => b.id === p.bank) || {};
-      return { id: p.id, name: p.name, target: p.target || 0, saved: p.saved || 0, bank: bank.name || 'Savings' };
+      const bankId = p.bankId || p.bank;
+      const bank = banks.find(b => b.id === bankId) || {};
+      const saved = balances[p.id] !== undefined ? balances[p.id] : (p.saved || 0);
+      return { id: p.id, name: p.name, target: p.target || 0, saved, bank: bank.name || 'Savings' };
     });
   } catch (e) { /* ignore */ }
 
@@ -871,13 +944,18 @@ function closeQuickAdd() {
 function getSavingsTargets() {
   const banks = [];
   const pots = [];
+  const entries = [];
   try { banks.push(...(JSON.parse(localStorage.getItem('ournest_savings_banks') || '[]'))); } catch (_) {}
   try { pots.push(...(JSON.parse(localStorage.getItem('ournest_savings_pots') || '[]'))); } catch (_) {}
+  try { entries.push(...(JSON.parse(localStorage.getItem('ournest_savings_entries') || '[]'))); } catch (_) {}
+  const balances = computeSavingsPotBalances(entries);
   const potOptions = pots.map(p => {
-    const bank = banks.find(b => b.id === p.bank) || {};
-    return { id: p.id, label: `${p.name} (${bank.name || 'Savings'})`, saved: p.saved || 0 };
+    const bankId = p.bankId || p.bank;
+    const bank = banks.find(b => b.id === bankId) || {};
+    const saved = balances[p.id] !== undefined ? balances[p.id] : (p.saved || 0);
+    return { id: p.id, label: `${p.name} (${bank.name || 'Savings'})`, saved };
   });
-  return { banks, pots, potOptions };
+  return { banks, pots, entries, balances, potOptions };
 }
 
 function openTransferSheet() {
@@ -885,7 +963,10 @@ function openTransferSheet() {
   const { potOptions } = getSavingsTargets();
   const opts = potOptions.map(o => `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join('');
   $.transferFrom.innerHTML = `<option value="main">Everyday account (main)</option>${opts}`;
-  $.transferTo.innerHTML = opts;
+  $.transferTo.innerHTML = opts
+    ? `<option value="main">Everyday account (main)</option>${opts}`
+    : '<option value="" disabled selected>Create a pot in Savings first</option>';
+  if (potOptions.length > 0) $.transferTo.value = potOptions[0].id;
   $.transferAmount.value = '';
   $.transferNote.value = '';
   $.transferFootnote.innerText = 'Moves money between pots \u2022 updates Savings balance';
@@ -915,14 +996,17 @@ async function submitTransfer() {
   const to = $.transferTo.value;
   const raw = parseFloat($.transferAmount.value);
   if (!raw || raw <= 0) { $.transferFootnote.innerText = 'Enter an amount greater than 0.'; $.transferFootnote.style.color = 'var(--burst)'; return; }
-  if (from === to) { $.transferFootnote.innerText = 'Choose two different pots.'; $.transferFootnote.style.color = 'var(--burst)'; return; }
+  if (!to || from === to) { $.transferFootnote.innerText = 'Choose two different pots.'; $.transferFootnote.style.color = 'var(--burst)'; return; }
 
-  const { banks, pots } = getSavingsTargets();
+  const { banks, pots, entries, balances } = getSavingsTargets();
   const fromPot = pots.find(p => p.id === from);
   const toPot = pots.find(p => p.id === to);
+  if (from !== 'main' && !fromPot) { $.transferFootnote.innerText = 'Source pot not found.'; $.transferFootnote.style.color = 'var(--burst)'; return; }
+  if (to !== 'main' && !toPot) { $.transferFootnote.innerText = 'Destination pot not found.'; $.transferFootnote.style.color = 'var(--burst)'; return; }
 
-  if (from !== 'main' && fromPot && raw > fromPot.saved) {
-    $.transferFootnote.innerText = `Not enough in ${fromPot.name}. Available: RM ${fromPot.saved.toFixed(2)}.`;
+  const fromAvailable = fromPot ? (balances[fromPot.id] !== undefined ? balances[fromPot.id] : (fromPot.saved || 0)) : 0;
+  if (from !== 'main' && raw > fromAvailable) {
+    $.transferFootnote.innerText = `Not enough in ${fromPot.name}. Available: RM ${fromAvailable.toFixed(2)}.`;
     $.transferFootnote.style.color = 'var(--burst)';
     return;
   }
@@ -930,33 +1014,60 @@ async function submitTransfer() {
   $.transferSubmitBtn.disabled = true;
   $.transferSubmitBtn.innerText = 'Moving\u2026';
 
-  const ts = Date.now();
-  const entry = { ts, from, to, amount: raw, note: $.transferNote.value.trim() || 'Transfer', fromName: fromPot ? fromPot.name : 'main', toName: toPot ? toPot.name : 'main' };
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const note = $.transferNote.value.trim() || 'Transfer';
+  const mkId = () => 'e_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
 
-  let entries = [];
-  try { entries = JSON.parse(localStorage.getItem('ournest_savings_entries') || '[]'); } catch (_) {}
-  entries.push(entry);
+  const fromBank = fromPot ? (banks.find(b => b.id === (fromPot.bankId || fromPot.bank)) || {}) : {};
+  const toBank = toPot ? (banks.find(b => b.id === (toPot.bankId || toPot.bank)) || {}) : {};
+
+  let fromEntryId = '';
+  let toEntryId = '';
+
+  if (from !== 'main' && fromPot) {
+    fromEntryId = mkId();
+    entries.push({ id: fromEntryId, potId: fromPot.id, date: nowIso, amount: -raw, note });
+  }
+  if (to !== 'main' && toPot) {
+    toEntryId = mkId();
+    entries.push({ id: toEntryId, potId: toPot.id, date: nowIso, amount: raw, note });
+  }
+
   try { localStorage.setItem('ournest_savings_entries', JSON.stringify(entries)); } catch (_) {}
-
-  if (from === 'main') { toPot.saved = (toPot.saved || 0) + raw; }
-  else if (to === 'main') { fromPot.saved = (fromPot.saved || 0) - raw; }
-  else { toPot.saved = (toPot.saved || 0) + raw; fromPot.saved = (fromPot.saved || 0) - raw; }
-  try { localStorage.setItem('ournest_savings_pots', JSON.stringify(pots)); } catch (_) {}
+  renderTopGoal();
 
   try {
     const res = await fetch(APPS_SCRIPT_URL, {
       method: 'POST', redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'savings', type: 'transfer', ts, from, to, amount: raw, note: entry.note })
+      body: JSON.stringify({
+        action: 'savings',
+        type: 'transfer',
+        from,
+        to,
+        fromBank: fromBank.name || '',
+        fromPotName: fromPot ? fromPot.name : '',
+        fromEntryId,
+        toBank: toBank.name || '',
+        toPotName: toPot ? toPot.name : '',
+        toEntryId,
+        amount: raw,
+        note
+      })
     });
-    $.transferFootnote.innerText = res.ok ? 'Transfer done \u2713' : 'Saved locally (server error)';
-    $.transferFootnote.style.color = res.ok ? 'var(--safe)' : 'var(--burst)';
+    const text = await res.text();
+    let result = null;
+    try { result = JSON.parse(text); } catch (_) { result = null; }
+    const ok = res.ok && result && result.ok;
+    $.transferFootnote.innerText = ok ? 'Transfer synced to Google Sheet \u2713' : 'Saved locally (server error)';
+    $.transferFootnote.style.color = ok ? 'var(--safe)' : 'var(--burst)';
   } catch (_) {
     $.transferFootnote.innerText = 'Saved locally (offline) \u2713';
     $.transferFootnote.style.color = 'var(--safe)';
   }
 
-  setTimeout(() => { $.transferSubmitBtn.disabled = false; closeTransferSheet(); }, 700);
+  setTimeout(() => { $.transferSubmitBtn.disabled = false; $.transferSubmitBtn.innerText = 'Transfer'; closeTransferSheet(); }, 700);
 }
 
 async function submitTransaction() {
@@ -1062,13 +1173,9 @@ function mergeLocalData(data) {
 
   if (inRange.length === 0) return data;
 
-  const csvHashes = new Set(data.map(t =>
-    `${t.amount}|${t.description}|${t.category}`
-  ));
+  const csvHashes = new Set(data.map(txnDedupeKey));
 
-  const notYetInCsv = inRange.filter(t =>
-    !csvHashes.has(`${t.amount}|${t.description}|${t.category}`)
-  );
+  const notYetInCsv = inRange.filter(t => !csvHashes.has(txnDedupeKey(t)));
 
   return [...data, ...notYetInCsv].sort((a, b) => b.date - a.date);
 }

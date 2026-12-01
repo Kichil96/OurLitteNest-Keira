@@ -362,41 +362,48 @@ async function addMoney(kind) {
   if (!pot) return;
   const bank = getBank(pot.bankId);
   const signed = kind === 'withdraw' ? -amount : amount;
+  const entry = { id: uid('e'), potId: pot.id, date: new Date(), amount: signed, note };
 
-  entries.push({ id: uid('e'), potId: pot.id, date: new Date(), amount: signed, note });
+  entries.push(entry);
   saveState();
   renderAll();
   closeSheet($.moneyBackdrop, $.moneySheet);
-  pushToSheet(bank, pot, signed, note);
+  postToAppsScript({
+    action: 'savings',
+    bank: bank ? bank.name : '',
+    potId: pot.id,
+    potName: pot.name,
+    amount: signed,
+    note,
+    entryId: entry.id
+  }, 'Synced to Google Sheet ✓');
 }
 
-async function pushToSheet(bank, pot, signedAmount, note) {
+async function postToAppsScript(payload, successMsg) {
+  setSyncLabel('Syncing to Google Sheet…', false);
   try {
     const res = await fetch(APPS_SCRIPT_URL, {
       method: 'POST',
       redirect: 'follow',
-      body: JSON.stringify({
-        action: 'savings',
-        bank: bank ? bank.name : '',
-        potId: pot.id,
-        potName: pot.name,
-        amount: signedAmount,
-        note
-      })
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
     });
     const text = await res.text();
     let result = null;
     try { result = JSON.parse(text); } catch (_) { result = null; }
     if (res.ok && result && result.ok) {
-      setSyncLabel('Synced to Google Sheet ✓', true);
+      setSyncLabel(successMsg || 'Synced to Google Sheet ✓', true);
+      return true;
     } else {
       const err = (result && result.error) || ('HTTP ' + res.status);
-      setSyncLabel('⚠ ' + err, false);
+      setSyncLabel('Saved locally (sync: ' + err + ')', false);
       console.error('Savings sync failed:', err);
+      return false;
     }
   } catch (err) {
     setSyncLabel('Saved locally (offline) ✓', true);
     console.error('Savings sync offline:', err);
+    return false;
   }
 }
 
@@ -423,15 +430,25 @@ function openBankSheet(bankId) {
 function saveBank() {
   const name = $.bankName.value.trim();
   if (!name) { $.bankName.focus(); return; }
+  let bank;
   if (editingBankId) {
-    const bank = getBank(editingBankId);
+    bank = getBank(editingBankId);
     if (bank) { bank.name = name; bank.color = selectedColor; }
   } else {
-    banks.push({ id: uid('b'), name, color: selectedColor });
+    bank = { id: uid('b'), name, color: selectedColor };
+    banks.push(bank);
   }
   saveState();
   renderAll();
   closeSheet($.bankBackdrop, $.bankSheet);
+  if (bank) {
+    postToAppsScript({
+      action: 'save_bank',
+      id: bank.id,
+      name: bank.name,
+      color: bank.color
+    }, 'Bank synced to Google Sheet ✓');
+  }
 }
 
 function deleteBank() {
@@ -445,6 +462,10 @@ function deleteBank() {
   saveState();
   renderAll();
   closeSheet($.bankBackdrop, $.bankSheet);
+  postToAppsScript({
+    action: 'delete_bank',
+    id: bank.id
+  }, 'Bank deleted from Google Sheet ✓');
 }
 
 /* ===== Pot ===== */
@@ -481,15 +502,26 @@ function savePot() {
   const targetRaw = parseFloat($.potTarget.value);
   const target = (!isNaN(targetRaw) && targetRaw > 0) ? targetRaw : null;
 
+  let pot;
   if (editingPotId) {
-    const pot = getPot(editingPotId);
+    pot = getPot(editingPotId);
     if (pot) { pot.bankId = bankId; pot.name = name; pot.target = target; }
   } else {
-    pots.push({ id: uid('p'), bankId, name, target });
+    pot = { id: uid('p'), bankId, name, target };
+    pots.push(pot);
   }
   saveState();
   renderAll();
   closeSheet($.potBackdrop, $.potSheet);
+  if (pot) {
+    postToAppsScript({
+      action: 'save_pot',
+      id: pot.id,
+      bankId: pot.bankId,
+      name: pot.name,
+      target: pot.target
+    }, 'Pot synced to Google Sheet ✓');
+  }
 }
 
 function deletePot() {
@@ -501,14 +533,50 @@ function deletePot() {
   saveState();
   renderAll();
   closeSheet($.potBackdrop, $.potSheet);
+  postToAppsScript({
+    action: 'delete_pot',
+    id: pot.id
+  }, 'Pot deleted from Google Sheet ✓');
 }
 
 /* ===== Sync ===== */
+let syncLabelTimer = null;
 function setSyncLabel(text, transient) {
+  if (syncLabelTimer) { clearTimeout(syncLabelTimer); syncLabelTimer = null; }
   $.syncLabel.textContent = text;
   if (transient) {
-    setTimeout(() => { $.syncLabel.textContent = 'Synced'; }, 4000);
+    syncLabelTimer = setTimeout(() => { $.syncLabel.textContent = 'Synced'; }, 4000);
   }
+}
+
+function parseFlexibleDate(dateStr) {
+  if (!dateStr) return null;
+  const s = String(dateStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const d = new Date(s);
+    if (!isNaN(d.getTime())) return d;
+  }
+  try {
+    const parts = s.split(' ');
+    const dateParts = parts[0].split(/[-/]/);
+    if (dateParts.length === 3) {
+      let day, month, year;
+      if (dateParts[0].length === 4) {
+        year = parseInt(dateParts[0], 10); month = parseInt(dateParts[1], 10) - 1; day = parseInt(dateParts[2], 10);
+      } else {
+        day = parseInt(dateParts[0], 10); month = parseInt(dateParts[1], 10) - 1; year = parseInt(dateParts[2], 10);
+      }
+      let hour = 0, minute = 0, second = 0;
+      if (parts[1]) {
+        const tp = parts[1].split(':');
+        hour = parseInt(tp[0], 10) || 0; minute = parseInt(tp[1], 10) || 0; second = parseInt(tp[2], 10) || 0;
+      }
+      const d = new Date(year, month, day, hour, minute, second);
+      if (!isNaN(d.getTime())) return d;
+    }
+  } catch (_) { /* ignore */ }
+  const fallback = new Date(s);
+  return isNaN(fallback.getTime()) ? null : fallback;
 }
 
 function parseCsv(text) {
@@ -532,9 +600,110 @@ function parseCsv(text) {
   return rows.filter(r => r.some(c => String(c).trim() !== ''));
 }
 
+function entryExists(potId, amount, note, d, entryId) {
+  return entries.some(en => {
+    if (entryId && en.id === entryId) return true;
+    if (en.potId !== potId || Number(en.amount) !== amount || String(en.note || '') !== note) return false;
+    if (!d) return true;
+    const enTime = new Date(en.date).getTime();
+    return !isNaN(enTime) && Math.abs(enTime - d.getTime()) < 60000;
+  });
+}
+
+function mergeRemoteEntry(bankName, potId, potName, d, amount, note, entryId) {
+  if (isNaN(amount) || !potName || bankName === 'TRANSFER') return false;
+
+  let bank = bankName
+    ? banks.find(b => b.name.toLowerCase() === bankName.toLowerCase())
+    : null;
+  if (!bank && bankName) {
+    bank = { id: uid('b'), name: bankName, color: PALETTE[banks.length % PALETTE.length] };
+    banks.push(bank);
+  }
+
+  let pot = potId ? pots.find(p => p.id === potId) : null;
+  if (!pot) {
+    pot = pots.find(p =>
+      p.name.toLowerCase() === potName.toLowerCase() &&
+      p.bankId === (bank ? bank.id : p.bankId)
+    );
+  }
+  if (!pot && bank) {
+    pot = { id: potId || uid('p'), bankId: bank.id, name: potName, target: null };
+    pots.push(pot);
+  }
+  if (!pot) return false;
+
+  if (entryExists(pot.id, amount, note, d, entryId)) return false;
+
+  entries.push({
+    id: entryId || uid('e'),
+    potId: pot.id,
+    date: d || new Date(),
+    amount,
+    note
+  });
+  return true;
+}
+
 async function fetchSavings() {
   setSyncLabel('Syncing…', false);
   try {
+    // Try live Apps Script endpoint first (includes SavingsMeta banks/pots + live entries)
+    try {
+      const apiRes = await fetch(APPS_SCRIPT_URL + '?action=get_savings&_=' + Date.now(), { cache: 'no-store' });
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        if (data && data.ok && Array.isArray(data.entries)) {
+          let changed = false;
+          if (Array.isArray(data.banks)) {
+            data.banks.forEach(rb => {
+              if (!rb.id || !rb.name) return;
+              const existing = banks.find(b => b.id === rb.id);
+              if (existing) {
+                if (existing.name !== rb.name || existing.color !== rb.color) {
+                  existing.name = rb.name;
+                  existing.color = rb.color || existing.color;
+                  changed = true;
+                }
+              } else {
+                banks.push({ id: rb.id, name: rb.name, color: rb.color || PALETTE[banks.length % PALETTE.length] });
+                changed = true;
+              }
+            });
+          }
+          if (Array.isArray(data.pots)) {
+            data.pots.forEach(rp => {
+              if (!rp.id || !rp.name) return;
+              const existing = pots.find(p => p.id === rp.id);
+              if (existing) {
+                if (existing.name !== rp.name || existing.bankId !== rp.bankId || existing.target !== rp.target) {
+                  existing.name = rp.name;
+                  existing.bankId = rp.bankId;
+                  existing.target = rp.target || null;
+                  changed = true;
+                }
+              } else {
+                pots.push({ id: rp.id, bankId: rp.bankId, name: rp.name, target: rp.target || null });
+                changed = true;
+              }
+            });
+          }
+          let added = 0;
+          data.entries.forEach(re => {
+            const d = parseFlexibleDate(re.date);
+            if (mergeRemoteEntry(re.bankName || '', re.potId || '', re.potName || '', d, Number(re.amount), String(re.note || ''), re.id)) {
+              added++;
+            }
+          });
+          if (added > 0 || changed) saveState();
+          setSyncLabel(added > 0 ? `Synced · ${added} new` : 'Up to date', true);
+          renderAll();
+          return;
+        }
+      }
+    } catch (_) { /* fall back to CSV */ }
+
     const busted = SAVINGS_CSV_URL + '&_=' + Date.now();
     const res = await fetch(busted, { cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -549,6 +718,7 @@ async function fetchSavings() {
     const idxDate = header.indexOf('date');
     const idxAmount = header.indexOf('amount');
     const idxNote = header.indexOf('note');
+    const idxEntryId = header.indexOf('entry id') >= 0 ? header.indexOf('entry id') : header.indexOf('entryid');
 
     if (idxPotName < 0 || idxAmount < 0) throw new Error('Bad header');
 
@@ -561,45 +731,12 @@ async function fetchSavings() {
       const amount = parseFloat(r[idxAmount]);
       const note = idxNote >= 0 ? String(r[idxNote] || '').trim() : '';
       const dateRaw = idxDate >= 0 ? r[idxDate] : '';
-      if (isNaN(amount) || !potName) continue;
+      const entryId = idxEntryId >= 0 ? String(r[idxEntryId] || '').trim() : '';
+      const d = parseFlexibleDate(dateRaw);
 
-      let bank = bankName
-        ? banks.find(b => b.name.toLowerCase() === bankName.toLowerCase())
-        : null;
-      if (!bank && bankName) {
-        bank = { id: uid('b'), name: bankName, color: PALETTE[banks.length % PALETTE.length] };
-        banks.push(bank);
+      if (mergeRemoteEntry(bankName, potId, potName, d, amount, note, entryId)) {
+        added++;
       }
-
-      let pot = potId ? pots.find(p => p.id === potId) : null;
-      if (!pot) {
-        pot = pots.find(p =>
-          p.name.toLowerCase() === potName.toLowerCase() &&
-          p.bankId === (bank ? bank.id : p.bankId)
-        );
-      }
-      if (!pot && bank) {
-        pot = { id: potId || uid('p'), bankId: bank.id, name: potName, target: null };
-        pots.push(pot);
-      }
-      if (!pot) continue;
-
-      const exists = entries.some(en =>
-        en.potId === pot.id &&
-        Number(en.amount) === amount &&
-        String(en.note || '') === note
-      );
-      if (exists) continue;
-
-      const d = new Date(dateRaw);
-      entries.push({
-        id: uid('e'),
-        potId: pot.id,
-        date: isNaN(d.getTime()) ? new Date() : d,
-        amount,
-        note
-      });
-      added++;
     }
 
     if (added > 0) {
